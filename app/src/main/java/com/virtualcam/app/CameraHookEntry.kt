@@ -103,6 +103,10 @@ class CameraHookEntry : IXposedHookLoadPackage {
                         XposedHelpers.callMethod(
                             callback,
                             "onError",
+                            arrayOf<Class<*>>(
+                                CameraDevice::class.java,
+                                Int::class.javaPrimitiveType!!
+                            ),
                             null,
                             CameraDevice.StateCallback.ERROR_CAMERA_DISABLED
                         )

@@ -79,15 +79,10 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Root or LSPosed Required")
             .setMessage(
-                "$reason
-
-" +
-                    "On LDPlayer or Android emulators:
-" +
-                    "1. Open Emulator Settings -> Other -> Root permission -> Enable, then restart emulator.
-" +
-                    "2. Grant Superuser (su) permission when VirtualCam asks.
-" +
+                "$reason\n\n" +
+                    "On LDPlayer or Android emulators:\n" +
+                    "1. Open Emulator Settings -> Other -> Root permission -> Enable, then restart emulator.\n" +
+                    "2. Grant Superuser (su) permission when VirtualCam asks.\n" +
                     "3. For custom video/photo live inside other apps, also enable VirtualCam inside LSPosed and select your target apps."
             )
             .setPositiveButton("Recheck Root") { _, _ -> refreshPrivilegeStatus() }
