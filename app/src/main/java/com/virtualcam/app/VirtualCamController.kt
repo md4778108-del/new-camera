@@ -88,14 +88,20 @@ class VirtualCamController(private val context: Context) {
 
     suspend fun saveCustomMedia(uri: Uri, type: FeedMediaType): Boolean = withContext(Dispatchers.IO) {
         val ext = if (type == FeedMediaType.VIDEO) "mp4" else "jpg"
+        val providerFile = File(context.filesDir, "virtualcam_feed.bin")
         val internalFile = File(context.filesDir, "virtualcam_feed.$ext")
         val copied = runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                internalFile.outputStream().use { output ->
+                providerFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             }
-            internalFile.exists() && internalFile.length() > 0
+            if (providerFile.exists() && providerFile.length() > 0) {
+                providerFile.copyTo(internalFile, overwrite = true)
+                true
+            } else {
+                false
+            }
         }.getOrDefault(false)
 
         val sharedPath = if (copied) {

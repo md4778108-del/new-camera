@@ -28,6 +28,14 @@
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+
+        <provider
+            android:name=".VirtualCamProvider"
+            android:authorities="com.virtualcam.app.provider"
+            android:exported="true" />
 
         <activity
             android:name=".MainActivity"
