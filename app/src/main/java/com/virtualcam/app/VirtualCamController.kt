@@ -2,6 +2,7 @@ package com.virtualcam.app
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
@@ -10,6 +11,8 @@ import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Properties
 
 data class TargetAppItem(
     val packageName: String,
@@ -22,27 +25,55 @@ enum class FeedMediaType {
     NONE, PHOTO, VIDEO
 }
 
+data class EnforcementResult(
+    val enforcedByRoot: Boolean,
+    val message: String
+)
+
 class VirtualCamController(private val context: Context) {
 
     companion object {
-        // World-readable prefs fallback allows Xposed hook modules to read state when enabled
         const val PREFS_NAME = "virtualcam_state"
+        const val SHARED_STATE_FILE = "/data/local/tmp/virtualcam_state.properties"
         private const val KEY_SELECTED_PKGS = "selected_packages"
         private const val KEY_KILLED_PKGS = "killed_camera_packages"
         private const val KEY_MEDIA_URI = "custom_media_uri"
+        private const val KEY_MEDIA_PATH = "custom_media_path"
         private const val KEY_MEDIA_TYPE = "custom_media_type"
         private const val KEY_MIRROR_FEED = "mirror_feed"
     }
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    @Suppress("DEPRECATION")
+    private val prefs: SharedPreferences = runCatching {
+        // LSPosed New XSharedPreferences allows MODE_WORLD_READABLE when module is enabled
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
+    }.getOrElse {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var availabilityCallback: CameraManager.AvailabilityCallback? = null
+
+    /**
+     * Hooked by CameraHookEntry to return true when LSPosed is active for VirtualCam.
+     */
+    fun isXposedActive(): Boolean = false
+
+    suspend fun checkRootAccess(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+            val output = process.inputStream.bufferedReader().readText()
+            val exitCode = process.waitFor()
+            exitCode == 0 && output.contains("uid=0")
+        }.getOrDefault(false)
+    }
 
     fun getSelectedPackages(): MutableSet<String> =
         prefs.getStringSet(KEY_SELECTED_PKGS, emptySet())?.toMutableSet() ?: mutableSetOf()
 
     fun saveSelectedPackages(packages: Set<String>) {
         prefs.edit().putStringSet(KEY_SELECTED_PKGS, packages).apply()
+        syncSharedStateFileAsync()
     }
 
     fun getKilledCameraPackages(): MutableSet<String> =
@@ -52,13 +83,39 @@ class VirtualCamController(private val context: Context) {
         val current = getKilledCameraPackages()
         if (killed) current.add(packageName) else current.remove(packageName)
         prefs.edit().putStringSet(KEY_KILLED_PKGS, current).apply()
+        syncSharedStateFileAsync()
     }
 
-    fun saveCustomMedia(uri: Uri, type: FeedMediaType) {
+    suspend fun saveCustomMedia(uri: Uri, type: FeedMediaType): Boolean = withContext(Dispatchers.IO) {
+        val ext = if (type == FeedMediaType.VIDEO) "mp4" else "jpg"
+        val internalFile = File(context.filesDir, "virtualcam_feed.$ext")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                internalFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            internalFile.exists() && internalFile.length() > 0
+        }.getOrDefault(false)
+
+        val sharedPath = if (copied) {
+            val tmpTarget = "/data/local/tmp/virtualcam_feed.$ext"
+            val rootCopied = runRootCommand(
+                "cp '${internalFile.absolutePath}' '$tmpTarget' && chmod 644 '$tmpTarget'"
+            )
+            if (rootCopied) tmpTarget else internalFile.absolutePath
+        } else {
+            ""
+        }
+
         prefs.edit()
             .putString(KEY_MEDIA_URI, uri.toString())
+            .putString(KEY_MEDIA_PATH, sharedPath)
             .putString(KEY_MEDIA_TYPE, type.name)
             .apply()
+
+        syncSharedStateFile()
+        copied
     }
 
     fun getCustomMediaUri(): Uri? =
@@ -71,6 +128,7 @@ class VirtualCamController(private val context: Context) {
 
     fun setMirrorFeed(mirror: Boolean) {
         prefs.edit().putBoolean(KEY_MIRROR_FEED, mirror).apply()
+        syncSharedStateFileAsync()
     }
 
     fun isMirrorFeed(): Boolean = prefs.getBoolean(KEY_MIRROR_FEED, false)
@@ -101,40 +159,72 @@ class VirtualCamController(private val context: Context) {
     }
 
     /**
-     * Kills camera access for a target package using privileged root shell if available,
-     * and persists the package in killed_camera_packages for the LSPosed CameraHookEntry.
-     * On standard non-rooted Android devices, third-party apps cannot revoke another app's
-     * runtime camera permission without root/ADB/LSPosed.
+     * Enforces camera kill for another app via Root (pm revoke + appops ignore + am force-stop)
+     * and writes state to SHARED_STATE_FILE so CameraHookEntry blocks openCamera() in LSPosed.
      */
-    suspend fun killCameraForPackage(packageName: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun killCameraForPackage(packageName: String): EnforcementResult = withContext(Dispatchers.IO) {
         setCameraKilled(packageName, true)
-        runCatching {
-            val commands = arrayOf(
-                "su", "-c",
-                "cmd appops set $packageName CAMERA ignore && am force-stop $packageName"
+        syncSharedStateFile()
+
+        val cmd = buildString {
+            append("pm revoke $packageName android.permission.CAMERA; ")
+            append("cmd appops set $packageName CAMERA ignore; ")
+            append("am force-stop $packageName")
+        }
+        val rootOk = runRootCommand(cmd)
+        if (rootOk) {
+            EnforcementResult(
+                enforcedByRoot = true,
+                message = "Camera revoked and process stopped for $packageName"
             )
-            val process = Runtime.getRuntime().exec(commands)
-            val exitCode = process.waitFor()
-            if (exitCode == 0) {
-                "Camera revoked and process stopped for $packageName"
-            } else {
-                "Marked $packageName as Camera Killed (enable LSPosed or Root for system enforcement)"
-            }
-        }.recover {
-            "Marked $packageName as Camera Killed in VirtualCam state (LSPosed/Root required to force-stop external apps)"
+        } else {
+            EnforcementResult(
+                enforcedByRoot = false,
+                message = "Root (su) denied for $packageName. Enable Root in emulator/device settings or enable VirtualCam in LSPosed."
+            )
         }
     }
 
-    suspend fun restoreCameraForPackage(packageName: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun restoreCameraForPackage(packageName: String): EnforcementResult = withContext(Dispatchers.IO) {
         setCameraKilled(packageName, false)
+        syncSharedStateFile()
+
+        val cmd = buildString {
+            append("cmd appops set $packageName CAMERA allow; ")
+            append("pm grant $packageName android.permission.CAMERA")
+        }
+        val rootOk = runRootCommand(cmd)
+        EnforcementResult(
+            enforcedByRoot = rootOk,
+            message = if (rootOk) {
+                "Restored camera access for $packageName"
+            } else {
+                "Cleared kill state for $packageName"
+            }
+        )
+    }
+
+    private fun runRootCommand(command: String): Boolean = runCatching {
+        val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
+        process.waitFor() == 0
+    }.getOrDefault(false)
+
+    private fun syncSharedStateFileAsync() {
+        Thread { syncSharedStateFile() }.start()
+    }
+
+    private fun syncSharedStateFile() {
         runCatching {
-            val process = Runtime.getRuntime().exec(
-                arrayOf("su", "-c", "cmd appops set $packageName CAMERA allow")
-            )
-            process.waitFor()
-            "Restored camera access for $packageName"
-        }.recover {
-            "Restored camera state for $packageName"
+            val props = Properties()
+            props.setProperty("selected_packages", getSelectedPackages().joinToString(","))
+            props.setProperty("killed_packages", getKilledCameraPackages().joinToString(","))
+            props.setProperty("media_path", prefs.getString(KEY_MEDIA_PATH, "") ?: "")
+            props.setProperty("media_type", prefs.getString(KEY_MEDIA_TYPE, "NONE") ?: "NONE")
+            props.setProperty("mirror_feed", isMirrorFeed().toString())
+
+            val localProps = File(context.filesDir, "virtualcam_state.properties")
+            localProps.outputStream().use { props.store(it, "VirtualCam State") }
+            runRootCommand("cp '${localProps.absolutePath}' '$SHARED_STATE_FILE' && chmod 644 '$SHARED_STATE_FILE'")
         }
     }
 

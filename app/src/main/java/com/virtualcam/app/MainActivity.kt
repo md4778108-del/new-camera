@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.Toast
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
@@ -23,6 +24,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: AppAdapter
     private var exoPlayer: ExoPlayer? = null
     private var allApps: List<TargetAppItem> = emptyList()
+    private var hasRootAccess = false
 
     private val pickVisualMedia = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -36,8 +38,10 @@ class MainActivity : AppCompatActivity() {
         }
         val mime = contentResolver.getType(uri).orEmpty()
         val mediaType = if (mime.startsWith("video/")) FeedMediaType.VIDEO else FeedMediaType.PHOTO
-        controller.saveCustomMedia(uri, mediaType)
-        renderLivePreview(uri, mediaType)
+        lifecycleScope.launch {
+            controller.saveCustomMedia(uri, mediaType)
+            renderLivePreview(uri, mediaType)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,6 +54,7 @@ class MainActivity : AppCompatActivity() {
         setupControls()
         restoreSavedMedia()
         loadApps()
+        refreshPrivilegeStatus()
 
         controller.startCameraAvailabilityMonitor { cameraId, available ->
             binding.tvCameraStatus.text = if (available) {
@@ -58,6 +63,36 @@ class MainActivity : AppCompatActivity() {
                 "Camera $cameraId: Occupied by active app"
             }
         }
+    }
+
+    private fun refreshPrivilegeStatus() {
+        lifecycleScope.launch {
+            hasRootAccess = controller.checkRootAccess()
+            val xposedActive = controller.isXposedActive()
+            val rootLabel = if (hasRootAccess) "Root: Granted" else "Root: Denied"
+            val hookLabel = if (xposedActive) "LSPosed: Active" else "LSPosed: Inactive"
+            binding.tvPrivilegeStatus.text = "$rootLabel · $hookLabel"
+        }
+    }
+
+    private fun showPrivilegeRequiredDialog(reason: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Root or LSPosed Required")
+            .setMessage(
+                "$reason
+
+" +
+                    "On LDPlayer or Android emulators:
+" +
+                    "1. Open Emulator Settings -> Other -> Root permission -> Enable, then restart emulator.
+" +
+                    "2. Grant Superuser (su) permission when VirtualCam asks.
+" +
+                    "3. For custom video/photo live inside other apps, also enable VirtualCam inside LSPosed and select your target apps."
+            )
+            .setPositiveButton("Recheck Root") { _, _ -> refreshPrivilegeStatus() }
+            .setNegativeButton("OK", null)
+            .show()
     }
 
     private fun setupRecyclerView() {
@@ -75,23 +110,37 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         controller.restoreCameraForPackage(app.packageName)
                     }
-                    Toast.makeText(this@MainActivity, result.getOrNull(), Toast.LENGTH_SHORT).show()
+                    if (killed && !result.enforcedByRoot && !controller.isXposedActive()) {
+                        showPrivilegeRequiredDialog(result.message)
+                    } else {
+                        Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_SHORT).show()
+                    }
                     updateSelectedSummary()
                 }
             },
             onLaunchApp = { app ->
                 if (app.isCameraKilled) {
-                    Toast.makeText(
-                        this,
-                        "${app.label}: Camera feed is KILLED before launch",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                val launch = packageManager.getLaunchIntentForPackage(app.packageName)
-                if (launch != null) {
-                    startActivity(launch)
+                    lifecycleScope.launch {
+                        // Re-enforce kill right before launch so camera permission stays revoked
+                        controller.killCameraForPackage(app.packageName)
+                        val launch = packageManager.getLaunchIntentForPackage(app.packageName)
+                        if (launch != null) {
+                            startActivity(launch)
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Cannot launch ${app.packageName}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 } else {
-                    Toast.makeText(this, "Cannot launch ${app.packageName}", Toast.LENGTH_SHORT).show()
+                    val launch = packageManager.getLaunchIntentForPackage(app.packageName)
+                    if (launch != null) {
+                        startActivity(launch)
+                    } else {
+                        Toast.makeText(this, "Cannot launch ${app.packageName}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         )
@@ -128,17 +177,25 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             lifecycleScope.launch {
+                var anyRootEnforced = false
                 targets.forEach { app ->
                     app.isCameraKilled = true
-                    controller.killCameraForPackage(app.packageName)
+                    val res = controller.killCameraForPackage(app.packageName)
+                    if (res.enforcedByRoot) anyRootEnforced = true
                 }
                 adapter.updateData(allApps)
                 updateSelectedSummary()
-                Toast.makeText(
-                    this@MainActivity,
-                    "Killed camera on ${targets.size} selected app(s)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (!anyRootEnforced && !controller.isXposedActive()) {
+                    showPrivilegeRequiredDialog(
+                        "Selected apps were marked in VirtualCam, but Root (su) was denied so Android blocked revoking their camera."
+                    )
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Killed camera on ${targets.size} selected app(s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         }
     }

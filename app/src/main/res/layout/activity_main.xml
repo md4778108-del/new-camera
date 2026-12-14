@@ -21,6 +21,15 @@
         android:text="Camera monitor ready"
         android:textSize="13sp" />
 
+    <TextView
+        android:id="@+id/tvPrivilegeStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="Checking Root &amp; LSPosed status..."
+        android:textSize="12sp"
+        android:textStyle="bold" />
+
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="220dp"
